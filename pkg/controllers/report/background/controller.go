@@ -100,6 +100,7 @@ type controller struct {
 
 	mapper        meta.RESTMapper
 	typeConverter patch.TypeConverterManager
+	scanner       utils.Scanner
 }
 
 func NewController(
@@ -156,6 +157,7 @@ func NewController(
 		mapper:             mapper,
 		secretLister:       secretLister,
 		typeConverter:      typeConverter,
+		scanner:            utils.NewScanner(logger, config, client, gctxStore, mapper, secretLister, typeConverter, celengine.ExceptionScope(exceptionNamespace)),
 	}
 	if vpolInformer != nil {
 		c.vpolLister = vpolInformer.Lister()
@@ -291,6 +293,7 @@ func (c *controller) updateVP(old, obj policiesv1beta1.ValidatingPolicyLike) {
 }
 
 func (c *controller) deleteVP(obj policiesv1beta1.ValidatingPolicyLike) {
+	c.scanner.Forget(obj.GetUID())
 	c.enqueueResources()
 }
 
@@ -305,6 +308,7 @@ func (c *controller) updateMP(old, obj policiesv1beta1.MutatingPolicyLike) {
 }
 
 func (c *controller) deleteMP(obj policiesv1beta1.MutatingPolicyLike) {
+	c.scanner.Forget(obj.GetUID())
 	c.enqueueResources()
 }
 
@@ -319,6 +323,7 @@ func (c *controller) updateIVP(old, obj policiesv1beta1.ImageValidatingPolicyLik
 }
 
 func (c *controller) deleteIVP(obj policiesv1beta1.ImageValidatingPolicyLike) {
+	c.scanner.Forget(obj.GetUID())
 	c.enqueueResources()
 }
 
@@ -651,8 +656,7 @@ func (c *controller) reconcileReport(
 			}
 		}
 		if full || reevaluate || actual[reportutils.PolicyLabel(policy)] != policy.GetResourceVersion() {
-			scanner := utils.NewScanner(logger, c.config, c.client, c.gctxStore, c.mapper, c.secretLister, c.typeConverter, celengine.ExceptionScope(c.exceptionNamespace))
-			for _, result := range scanner.ScanResource(ctx, *target, gvr, "", ns, vapBindings, mapBindings, celexceptions, policy) {
+			for _, result := range c.scanner.ScanResource(ctx, *target, gvr, "", ns, vapBindings, mapBindings, celexceptions, policy) {
 				if result.Error != nil {
 					return result.Error
 				} else if result.EngineResponse != nil {
