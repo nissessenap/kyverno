@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/mutating/patch"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 )
@@ -43,6 +44,7 @@ type scanner struct {
 	mapper         meta.RESTMapper
 	typeConverter  patch.TypeConverterManager
 	exceptionScope celengine.ExceptionScope
+	providers      *providerCache
 }
 
 type ScanResult struct {
@@ -62,6 +64,8 @@ type Scanner interface {
 		[]*policiesv1beta1.PolicyException,
 		...engineapi.GenericPolicy,
 	) map[*engineapi.GenericPolicy]ScanResult
+	// Forget drops what the scanner cached for the policy with this UID, once it is deleted.
+	Forget(types.UID)
 }
 
 func NewScanner(
@@ -83,7 +87,12 @@ func NewScanner(
 		secretLister:   secretLister,
 		typeConverter:  typeConverter,
 		exceptionScope: exceptionScope,
+		providers:      newProviderCache(),
 	}
+}
+
+func (s *scanner) Forget(uid types.UID) {
+	s.providers.forget(uid)
 }
 
 func (s *scanner) ScanResource(
@@ -129,8 +138,10 @@ func (s *scanner) ScanResource(
 
 	for i, policy := range vpols {
 		if pol := policy.AsValidatingPolicyLike(); pol != nil {
-			compiler := vpolcompiler.NewCompiler()
-			provider, err := vpolengine.NewProvider(compiler, []policiesv1beta1.ValidatingPolicyLike{pol}, exceptions, s.exceptionScope)
+			matched := s.exceptionScope.Select(exceptions, pol.GetKind(), pol.GetName(), pol.GetNamespace())
+			provider, err := cachedProvider(s.providers, pol, matched, func() (vpolengine.ProviderFunc, error) {
+				return vpolengine.NewProvider(vpolcompiler.NewCompiler(), []policiesv1beta1.ValidatingPolicyLike{pol}, matched, s.exceptionScope)
+			})
 			if err != nil {
 				logger.Error(err, "failed to create policy provider")
 				results[&vpols[i]] = ScanResult{nil, err}
@@ -174,8 +185,10 @@ func (s *scanner) ScanResource(
 
 	for i, policy := range mpols {
 		if pol := policy.AsMutatingPolicyLike(); pol != nil {
-			compiler := mpolcompiler.NewCompiler()
-			provider, err := mpolengine.NewProvider(compiler, []policiesv1beta1.MutatingPolicyLike{pol}, exceptions, libs.GetLibsCtx(), s.exceptionScope)
+			matched := s.exceptionScope.Select(exceptions, pol.GetKind(), pol.GetName(), pol.GetNamespace())
+			provider, err := cachedProvider(s.providers, pol, matched, func() (mpolengine.Provider, error) {
+				return mpolengine.NewProvider(mpolcompiler.NewCompiler(), []policiesv1beta1.MutatingPolicyLike{pol}, matched, libs.GetLibsCtx(), s.exceptionScope)
+			})
 			if err != nil {
 				logger.Error(err, "failed to create policy provider")
 				results[&mpols[i]] = ScanResult{nil, err}
@@ -230,7 +243,10 @@ func (s *scanner) ScanResource(
 
 	for i, policy := range ivpols {
 		if pol := policy.AsImageValidatingPolicyLike(); pol != nil {
-			provider, err := ivpolengine.NewProvider(iveval.NewCompiler(s.secretLister), []policiesv1beta1.ImageValidatingPolicyLike{pol}, exceptions, s.exceptionScope)
+			matched := s.exceptionScope.Select(exceptions, pol.GetKind(), pol.GetName(), pol.GetNamespace())
+			provider, err := cachedProvider(s.providers, pol, matched, func() (ivpolengine.ProviderFunc, error) {
+				return ivpolengine.NewProvider(iveval.NewCompiler(s.secretLister), []policiesv1beta1.ImageValidatingPolicyLike{pol}, matched, s.exceptionScope)
+			})
 			if err != nil {
 				logger.Error(err, "failed to create image verification policy provider")
 				results[&ivpols[i]] = ScanResult{nil, err}
